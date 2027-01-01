@@ -4,7 +4,7 @@
   "chain_shape": "paper-rooted",
   "source": {
     "repository": "https://github.com/annefou/beni-fire-biomass-healpix",
-    "commit": "687d6593d97bd5ef7b0cc9f300b042e55ba65fb6",
+    "commit": "361586fabca691d9a4e4138c4008f9cbb7a7f4ba",
     "figure": "figures/main_result.png"
   },
   "steps": [
@@ -47,11 +47,23 @@
             "uri": "http://www.wikidata.org/entity/Q199687",
             "label": "remote sensing"
           }
+        ],
+        "st3": [
+          {
+            "dataset": "https://doi.org/10.5285/6429d1aafe1e43b9b414e4a5a7f8b903"
+          },
+          {
+            "dataset": "https://doi.org/10.5285/d441079fc77f49fabeb41330612b252f"
+          },
+          {
+            "dataset": "https://doi.org/10.16904/envidat.228"
+          }
         ]
       },
       "provenance": {
         "aida": "nanopubs/drafts/02_aida.md",
-        "topic": "nanopubs/drafts/02_aida.md + Wikidata"
+        "topic": "nanopubs/drafts/02_aida.md + Wikidata",
+        "st3": "nanopubs/drafts/02_aida.md"
       },
       "published_uri": null
     },
@@ -148,7 +160,7 @@
         "outcome": "nanopubs/drafts/05_outcome.md",
         "label": "nanopubs/drafts/05_outcome.md",
         "repo": "CITATION.cff",
-        "date": "CITATION.cff",
+        "date": "nanopubs/drafts/05_outcome.md",
         "validationStatus": "nanopubs/drafts/05_outcome.md",
         "conclusion": "nanopubs/drafts/05_outcome.md",
         "evidence": "nanopubs/drafts/05_outcome.md",
@@ -170,11 +182,23 @@
           {
             "cites": "http://purl.org/spar/cito/qualifies",
             "cited": "https://doi.org/10.1126/science.1210465"
+          },
+          {
+            "cites": "http://purl.org/spar/cito/usesDataFrom",
+            "cited": "https://doi.org/10.5285/6429d1aafe1e43b9b414e4a5a7f8b903"
+          },
+          {
+            "cites": "http://purl.org/spar/cito/usesDataFrom",
+            "cited": "https://doi.org/10.5285/d441079fc77f49fabeb41330612b252f"
+          },
+          {
+            "cites": "http://purl.org/spar/cito/usesMethodIn",
+            "cited": "https://doi.org/10.5281/zenodo.22904851"
           }
         ]
       },
       "provenance": {
-        "st02": "cites = validation status (see 05_outcome); cited = CITATION.cff references[article]"
+        "st02": "cites = nanopubs/drafts/06_citation.md; cited = nanopubs/drafts/06_citation.md; further rows = nanopubs/drafts/06_citation.md"
       },
       "published_uri": null
     }

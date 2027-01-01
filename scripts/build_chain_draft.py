@@ -33,6 +33,7 @@ Run (offline, no special deps beyond ruamel.yaml which CITATION.cff needs):
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import re
 import subprocess
@@ -119,6 +120,13 @@ REPEATABLE_TEXT_FIELDS = {
     ("07_research_software", "dataset"): ("datasets", "Related Datasets"),
 }
 
+# Repeatable groups whose rows are objects (docs/chain-draft-contract.md, component
+# audit): (step, snapshot field) -> (form field, row key, draft heading).
+REPEATABLE_OBJECT_FIELDS = {
+    ("02_aida", "dataset"): ("st3", "dataset", "Supported by datasets"),
+    ("02_aida", "publication"): ("st4", "publication", "Supported by other publications"),
+}
+
 # Scalar content fields whose draft heading doesn't contain the placeholder label,
 # so label-matching fails — (step, snapshot placeholder id) -> the draft heading to
 # read the value from. (The output key stays the placeholder/component field name.)
@@ -138,6 +146,7 @@ DRAFT_HEADING_ALIAS = {
     ("07_research_software", "researchoutput"): "Related Publications",
     ("08_synthesis", "source"): "Supporting sources",
     ("08_synthesis", "date"): "Completion date",
+    ("05_outcome", "date"): "Choose completion date",
     ("06_citation", "work"): "Identifier for the citing creative work",
     # The Wikidata pickers: the draft uses the platform's own wording so the
     # drafter recognises the control they will meet in the form.
@@ -334,6 +343,70 @@ def _draft_sections(text: str) -> dict:
     return out
 
 
+_URL_RE = re.compile(r"https?://[^\s)\]>,;`*]+|\b10\.\d{4,9}/[^\s)\]>,;`*]+")
+_DOI_URL_RE = re.compile(r"^https?://(dx\.)?doi\.org/10\.\d+/\S+$", re.I)
+_CITO_ROW_RE = re.compile(r"^\s*[-*]\s+Type:\s*(.+?)\s*(?:→|->)\s*URL:\s*(\S+)", re.M)
+
+
+def _as_url(v: str) -> str:
+    v = v.rstrip(".")
+    return v if v.startswith("http") else f"https://doi.org/{v}"
+
+
+def draft_urls(draft_text: str, heading: str) -> list[str]:
+    """URLs/DOIs listed under a draft heading, one per bullet line (skeleton
+    placeholders such as ``- _DOI 1: ___`` hold none and are skipped)."""
+    body = _draft_sections(draft_text).get(_norm(heading)) or ""
+    out = []
+    for line in body.splitlines():
+        if not re.match(r"^\s*[-*]\s+", line):
+            continue
+        m = _URL_RE.search(line)
+        if m:
+            out.append(_as_url(m.group(0)))
+    return out
+
+
+def cito_uri(value: str) -> str | None:
+    """A CiTO relation URI from what a draft records: the URI, ``cito:x``,
+    ``citesAsAuthority``, or the vocabulary label ``cites as authority[ - …]``."""
+    v = value.strip().strip("`").strip()
+    if not v:
+        return None
+    if v.startswith(CITO):
+        return v
+    v = v.split(" - ")[0].strip()
+    v = v[5:] if v.startswith("cito:") else v
+    words = re.split(r"[\s_]+", v)
+    if len(words) > 1:
+        v = words[0].lower() + "".join(w[:1].upper() + w[1:].lower() for w in words[1:])
+    return CITO + v if re.fullmatch(r"[a-z][A-Za-z]+", v) else None
+
+
+def draft_citations(draft_text: str) -> tuple[str | None, str | None, list[dict]]:
+    """The citation type and cited work recorded for the first citation (the fenced
+    values under the ``Citation Type`` and ``DOI or other URL of the cited work``
+    headings), and any further ``- Type: … → URL: …`` rows."""
+    first = first_url = None
+    m = re.search(r"^#+\s*Citation Type[^\n]*\n(.*?)(?=^#+\s)", draft_text, re.M | re.S)
+    if m:
+        f = re.search(r"```[a-z]*\n(.*?)```", m.group(1), re.S)
+        if f and f.group(1).strip():
+            first = cito_uri(f.group(1).strip().splitlines()[0])
+    m = re.search(r"^#+\s*DOI or other URL of the cited work[^\n]*\n(.*?)(?=^#+\s|\Z)", draft_text, re.M | re.S)
+    if m:
+        f = re.search(r"```[a-z]*\n(.*?)```", m.group(1), re.S)
+        u = _URL_RE.match(f.group(1).strip()) if f else None
+        if u and "{{" not in u.group(0):          # the skeleton's {{PAPER_DOI}} is not a value
+            first_url = _as_url(u.group(0))
+    rows = []
+    for rel, url in _CITO_ROW_RE.findall(draft_text):
+        uri, u = cito_uri(rel), _URL_RE.match(url)
+        if uri and u:
+            rows.append({"cites": uri, "cited": _as_url(u.group(0))})
+    return first, first_url, rows
+
+
 def draft_choice(draft_text: str, field: dict) -> str | None:
     """The vocabulary URI the agent checked for a restricted_choice field.
 
@@ -450,6 +523,25 @@ def declares_concept_type(field: dict) -> bool:
 UNRESOLVED: list[tuple[str, str, str]] = []
 EMPTY_WIKIDATA: list[tuple[str, str, int]] = []
 MISLABELLED: list[tuple[str, str, str, str, str]] = []
+# Bare labels resolved by search: (label, qid, label found, description). Nobody
+# chose these items, so the build names each one for the researcher to confirm.
+SEARCHED: list[tuple[str, str, str, str]] = []
+# Steps whose completion date fell back to the release date in CITATION.cff.
+RELEASE_DATE_USED: list[tuple[str, str]] = []
+
+# `instance of` (P31) values that are never what a keyword or discipline means.
+# Searching "flood" returns the surname Flood (Q16869970) ahead of the
+# phenomenon (Q8068). Names and disambiguation pages only: the template declares
+# no type for these fields, so this must not grow into one.
+NOT_A_TOPIC = {
+    "Q101352",    # family name
+    "Q202444",    # given name
+    "Q12308941",  # male given name
+    "Q11879590",  # female given name
+    "Q3409032",   # unisex given name
+    "Q4167410",   # Wikimedia disambiguation page
+    "Q22808320",  # Wikimedia human name disambiguation page
+}
 
 
 def _labels_agree(asked: str, got: str) -> bool:
@@ -481,21 +573,42 @@ WIKIDATA_UA = ("forrt-replication-template/1.0 "
                "(+https://github.com/ScienceLiveHub/forrt-replication-template)")
 
 
+WIKIDATA_ATTEMPTS = 3
+WIKIDATA_WAIT = 2.0                    # seconds between attempts
+
+# The key each action's answer must contain. Under load Wikidata replies HTTP 200
+# with an `error` ("cirrussearch-too-busy-error") or with the key missing, which
+# reads as "no match" unless it is checked. A real no-match has the key, empty.
+WIKIDATA_ANSWER_KEY = {"wbsearchentities": "search", "wbgetentities": "entities",
+                       "wbgetclaims": "claims"}
+
+
 def _wikidata_get(params: dict, timeout: int) -> dict | None:
-    """One Wikidata API call. None on failure, with a warning — never silent:
-    a lookup that fails leaves a field empty, and the researcher needs to know
-    that happened rather than discover it after publishing."""
+    """One Wikidata API call, retried while busy. None on failure, with a warning
+    — never silent: a lookup that fails leaves a field empty, and the researcher
+    needs to know that happened rather than discover it after publishing."""
+    import time
     import urllib.parse
     import urllib.request
     url = WIKIDATA_API + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"User-Agent": WIKIDATA_UA})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        print(f"Wikidata lookup failed ({params.get('search') or params.get('entity')}): "
-              f"{type(exc).__name__}: {exc}", file=sys.stderr)
-        return None
+    why = ""
+    for attempt in range(WIKIDATA_ATTEMPTS):
+        if attempt:
+            time.sleep(WIKIDATA_WAIT)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            why = f"{type(exc).__name__}: {exc}"
+            continue
+        if "error" not in d and WIKIDATA_ANSWER_KEY.get(params["action"], "success") in d:
+            return d
+        why = (d.get("error") or {}).get("code") or "incomplete answer"
+    asked = params.get("search") or params.get("entity") or params.get("ids")
+    print(f"Wikidata lookup failed ({asked}): {why}. This is not a missing item — "
+          f"re-run the build.", file=sys.stderr)
+    return None
 
 
 def _wikidata_search(label: str, limit: int, timeout: int) -> list:
@@ -513,6 +626,22 @@ def _wikidata_claims(qid: str, prop: str, *, timeout: int = 15) -> list:
         "action": "wbgetclaims", "property": prop, "format": "json", "entity": qid,
     }, timeout)
     return ((d or {}).get("claims") or {}).get(prop) or []
+
+
+def _wikidata_instance_of(qids: list[str], *, timeout: int = 15) -> dict[str, set[str]] | None:
+    """P31 values per item in one call; None if the lookup failed."""
+    d = _wikidata_get({
+        "action": "wbgetentities", "ids": "|".join(qids), "props": "claims",
+        "format": "json",
+    }, timeout)
+    if d is None or "entities" not in d:
+        return None
+    out: dict[str, set[str]] = {}
+    for qid, entity in d["entities"].items():
+        values = (((s.get("mainsnak") or {}).get("datavalue") or {}).get("value")
+                  for s in (entity.get("claims") or {}).get("P31") or [])
+        out[qid] = {v["id"] for v in values if isinstance(v, dict) and v.get("id")}
+    return out
 
 
 # A draft may name the item explicitly, `global warming (Q7942)`. Honour it.
@@ -559,8 +688,12 @@ def resolve_wikidata(label: str, *, require_concept: bool = False,
     phenomenon), a painting, and a scholarly article. So widen the search and take
     the first candidate that is actually a class, and return None rather than bind
     a wrong one — an empty field is recoverable, a wrong signed value is not.
+
+    Untyped fields take the first hit that is not a name or a disambiguation page
+    (NOT_A_TOPIC). That is a floor, not a judgement: the item is recorded in
+    SEARCHED so the build can show it. Writing `label (Q…)` avoids the search.
     """
-    hits = _wikidata_search(label, 7 if require_concept else 1, timeout)
+    hits = _wikidata_search(label, 7, timeout)
     if not hits:
         return None
 
@@ -571,7 +704,15 @@ def resolve_wikidata(label: str, *, require_concept: bool = False,
         }
 
     if not require_concept:
-        return as_item(hits[0])
+        kinds = _wikidata_instance_of([h["id"] for h in hits], timeout=timeout)
+        if kinds is None:
+            return None
+        for h in hits:
+            if not kinds.get(h["id"], set()) & NOT_A_TOPIC:
+                item = as_item(h)
+                SEARCHED.append((label, h["id"], item["label"], h.get("description") or ""))
+                return item
+        return None
     for h in hits:
         if _wikidata_claims(h["id"], "P279", timeout=timeout):
             return as_item(h)
@@ -641,16 +782,34 @@ def build_step(step: str, spec: dict, registry_meta: dict, cff: dict,
     # docs/chain-draft-contract.md). Prepare one row: the relation suggested from
     # the Outcome's validation status, cited = the replicated paper.
     if step == "06_citation":
+        drafted_type, drafted_cited, extra_rows = (draft_citations(draft_text) if draft_text
+                                                   else (None, None, []))
         row: dict = {}
-        if cito_relation:
-            row["cites"] = cito_relation
-        paper = metadata_value(step, "cited", cff)
+        if drafted_type:                       # the agent's recorded choice wins: in a
+            row["cites"] = drafted_type        # question-rooted chain the cited paper is
+        elif cito_relation:                    # not confirmed or qualified, so the status
+            row["cites"] = cito_relation       # mapping would publish the wrong relation
+        # The first citation is the work the chain is about, so it must be a DOI.
+        # A drafted DOI wins (a question-rooted chain may cite a paper other than
+        # CITATION.cff's). Anything else stops the build: substituting the paper
+        # would pair the drafted relation with a work the author did not name.
+        if drafted_cited and not _DOI_URL_RE.match(drafted_cited):
+            raise SystemExit(
+                f"{drafts_label}/{step}.md: the first citation's URL is not a DOI ({drafted_cited}). "
+                "The first citation must be a DOI (or the placeholder, for the CITATION.cff paper); "
+                "put links to other works, such as another chain's nanopublication, under "
+                "'Additional citations'.")
+        paper = drafted_cited or metadata_value(step, "cited", cff)
         if paper:
             row["cited"] = paper
-        if row:
-            prefill["st02"] = [row]
-            provenance["st02"] = ("cites = validation status (see 05_outcome); "
-                                  "cited = CITATION.cff references[article]")
+        rows = ([row] if row else []) + extra_rows
+        if rows:
+            prefill["st02"] = rows
+            provenance["st02"] = ((f"cites = {drafts_label}/{step}.md" if drafted_type
+                                   else "cites = validation status (see 05_outcome)")
+                                  + (f"; cited = {drafts_label}/{step}.md" if drafted_cited
+                                     else "; cited = CITATION.cff references[article]")
+                                  + (f"; further rows = {drafts_label}/{step}.md" if extra_rows else ""))
         return _finish(step, registry_meta, prefill, provenance, manual, published_uri)
 
     carried = carried_placeholders(step)
@@ -660,7 +819,12 @@ def build_step(step: str, spec: dict, registry_meta: dict, cff: dict,
             continue                                   # wizard fills from a prior URI
         if f["kind"] == "restricted_choice":
             manual.append(name)                        # flag: agent's call, confirm it
-            choice = draft_choice(draft_text, f) if draft_text else None
+            alias = DRAFT_HEADING_ALIAS.get((step, name))
+            choice = None
+            if draft_text:                             # skeleton heading first, then the
+                if alias:                              # template's own label
+                    choice = draft_choice(draft_text, {**f, "label": alias})
+                choice = choice or draft_choice(draft_text, f)
             if choice is not None:
                 prefill[name] = choice                 # ...but pre-fill the recorded choice
                 provenance[name] = f"{drafts_label}/{step}.md"
@@ -669,9 +833,9 @@ def build_step(step: str, spec: dict, registry_meta: dict, cff: dict,
         if wk:                                         # Wikidata concept field
             form_field, is_array = wk
             items, wanted = [], []
+            wk_alias = DRAFT_HEADING_ALIAS.get((step, name))   # also used below, offline
             if draft_text and resolve is not None:
                 needs_concept = declares_concept_type(f)
-                wk_alias = DRAFT_HEADING_ALIAS.get((step, name))
                 wk_lookup = {"label": wk_alias} if wk_alias else f
                 wanted = draft_labels(draft_text, wk_lookup)
                 for raw in wanted:
@@ -698,6 +862,14 @@ def build_step(step: str, spec: dict, registry_meta: dict, cff: dict,
                 # topic field reaches a signed nanopub empty.
                 EMPTY_WIKIDATA.append((step, name, len(wanted)))
             continue
+        ro = REPEATABLE_OBJECT_FIELDS.get((step, name))
+        if ro:                                         # repeatable [{key: url}] group
+            form_field, key, heading = ro
+            urls = draft_urls(draft_text, heading) if draft_text else []
+            if urls:
+                prefill[form_field] = [{key: u} for u in urls]
+                provenance[form_field] = f"{drafts_label}/{step}.md"
+            continue
         rt = REPEATABLE_TEXT_FIELDS.get((step, name))
         if rt:                                         # repeatable plain-URL list
             form_field, heading = rt
@@ -706,8 +878,18 @@ def build_step(step: str, spec: dict, registry_meta: dict, cff: dict,
                 prefill[form_field] = urls             # array of plain strings
                 provenance[form_field] = f"{drafts_label}/{step}.md"
             continue
+        if name == "date" and (step, name) in DRAFT_HEADING_ALIAS and draft_text:
+            # When the study finished is not when the software was released, so
+            # the drafted date wins over CITATION.cff's date-released.
+            val = draft_content(draft_text, {"label": DRAFT_HEADING_ALIAS[(step, name)]})
+            if val is not None:
+                prefill[name] = val
+                provenance[name] = f"{drafts_label}/{step}.md"
+                continue
         mv = metadata_value(step, name, cff)
         if mv is not None:
+            if name == "date" and (step, name) in DRAFT_HEADING_ALIAS:
+                RELEASE_DATE_USED.append((step, mv))
             prefill[name] = mv
             provenance[name] = "CITATION.cff"
             continue
@@ -850,6 +1032,8 @@ def draft_has_content(text: str, spec: dict, step: str = "") -> bool:
     so the same value would be extracted: content fields (with heading alias) and
     repeatable plain-URL lists both count."""
     for i, f in enumerate(spec.get("fields", [])):
+        if is_metadata_field(step, f["id"]):
+            continue                    # a date filled at init is not a drafted step
         if is_content_field(step, i, f):
             alias = DRAFT_HEADING_ALIAS.get((step, f["id"]))
             if draft_content(text, {"label": alias} if alias else f) is not None:
@@ -866,6 +1050,146 @@ def _git(repo_root: Path, *args: str, default: str = "") -> str:
                               capture_output=True, text=True, timeout=10).stdout.strip() or default
     except Exception:  # noqa: BLE001
         return default
+
+
+# --- the sample behind the headline number ---------------------------------
+# The Outcome draft names the committed file listing the dates / sites / records
+# used, under whatever name the study gave it, or says why there is none. Without
+# it a wrong period cannot be noticed: the total survives in results/, the dates
+# do not. Asked for in the draft because every study fills that in, whereas
+# analyses do not all run in notebooks/03_analysis.py.
+SAMPLE_LINE_RE = re.compile(r"<!--\s*sample:[ \t]*(.*?)\s*-->", re.S)
+SAMPLE_STEPS = ("04_study", "05_outcome")
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun",
+           "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH = (r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|"
+          r"Aug(?:ust)?|Sept?(?:ember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?")
+_YEAR = r"(?:1[6-9]|20)\d{2}"
+_WHEN = (rf"(?:(?:\d{{1,2}}\s+)?{_MONTH}\s+{_YEAR}"
+         rf"|{_YEAR}-(?:0[1-9]|1[0-2])(?:-\d{{2}})?(?!\d)|{_YEAR})")
+_PERIOD_RE = re.compile(
+    rf"(?<![\w/.-])({_WHEN}|(?:\d{{1,2}}\s+)?{_MONTH})"
+    rf"(?:\s*[-–—]\s*|\s+(?:to|until|through|(and))\s+)({_WHEN})(?![\w/])", re.I)
+_ISO_RE = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?(?=$|[T ])")
+
+
+def _iso(when: str) -> str:
+    """A written date as an ISO prefix, no more precise than it was written."""
+    if re.match(r"\d{4}", when):
+        return when
+    m = re.match(rf"(?:(\d{{1,2}})\s+)?([A-Za-z]+)\.?\s+({_YEAR})", when)
+    day, month, year = m.groups()
+    out = f"{year}-{_MONTHS.index(month[:3].lower()) + 1:02d}"
+    return f"{out}-{int(day):02d}" if day else out
+
+
+def stated_periods(text: str) -> list[tuple[str, str, str]]:
+    """Every ``start – end`` period in prose, as (as written, start, end)."""
+    found = []
+    text = _URL_RE.sub(" ", text)
+    for m in _PERIOD_RE.finditer(text):
+        start, joined_by_and, end = m.groups()
+        if joined_by_and and not re.search(r"\bbetween\s+$", text[:m.start()], re.I):
+            continue                                # "in 1987 and 2017" is two years
+        if not re.search(_YEAR, start):             # "June–August 2017"
+            if not re.search(_MONTH, end, re.I):
+                continue
+            start = f"{start} {re.search(_YEAR, end).group()}"
+        found.append((m.group(), _iso(start), _iso(end)))
+    return found
+
+
+def read_sample(path: Path) -> tuple[int, str | None, str | None, str | None]:
+    """(rows, date column, first, last). The date column is ``date`` if there is
+    one, else the first column in which every value is an ISO date."""
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        rows = list(csv.DictReader(fh))
+    columns = sorted(rows[0], key=lambda c: c != "date") if rows else []
+    for col in columns:
+        values = [(r[col] or "").strip() for r in rows]
+        bare_years = all(re.fullmatch(r"\d{4}", v) for v in values)
+        if bare_years and "year" not in str(col).lower():
+            continue                                # a four-digit id or count
+        if all(_ISO_RE.match(v) for v in values):
+            values = sorted(_ISO_RE.match(v).group() for v in values)
+            return len(rows), col, values[0], values[-1]
+    return len(rows), None, None, None
+
+
+def sample_source(root: Path, outcome_draft: str) -> tuple[Path | None, str]:
+    """(file, its name in the draft), or (None, reason) when the study has no list.
+    Stops the build if the draft says neither, or names a file others cannot get."""
+    m = SAMPLE_LINE_RE.search(outcome_draft)
+    value = m.group(1).strip().strip("`") if m else ""
+    how = ("In 05_outcome.md, write\n"
+           "    <!-- sample: results/your_file.csv -->\n"
+           "naming the committed file with one row per date, site or record behind the "
+           "headline number, or\n"
+           "    <!-- sample: none — why there is no such list -->")
+    if not value:
+        raise SystemExit(f"Sample: the Outcome draft does not say what the headline "
+                         f"number was computed on. {how}")
+    none = re.match(r"none\b[\s:,.–—-]*(.*)", value, re.I | re.S)
+    if none:
+        if not none.group(1):
+            raise SystemExit(f"Sample: 'none' needs a reason. {how}")
+        return None, none.group(1)
+    path = root / value
+    if not path.is_file():
+        raise SystemExit(f"Sample: {value}, named in the Outcome draft, does not exist. {how}")
+    if _git(root, "rev-parse", "--git-dir") and not _git(root, "ls-files", "--", value):
+        raise SystemExit(f"Sample: {value} is not in git, so nobody else can check it. "
+                         f"`git add` it, moving it out of an ignored folder such as "
+                         f"data/ if needed.")
+    return path, value
+
+
+def sample_report(root: Path, steps: list[dict], outcome_draft: str) -> list[str]:
+    """Lines comparing the sample with the periods and count that the Study and
+    Outcome state. Advisory: a draft may rightly mention other periods."""
+    text = {s["step"]: {k: v for k, v in s["prefill"].items() if isinstance(v, str)}
+            for s in steps if s["step"] in SAMPLE_STEPS and not s.get("published_uri")}
+    if not text.get("05_outcome", {}).get("conclusion"):
+        return []                       # not drafted yet, or already published
+    path, named = sample_source(root, outcome_draft)
+    if path is None:
+        return [f"Sample: none — {named}. Periods and counts were not checked."]
+    if path.suffix.lower() != ".csv":
+        return [f"Sample: {named} is not a CSV, so periods and counts were not checked."]
+    n, col, first, last = read_sample(path)
+    lines = [f"Sample: {n} rows in {named}"
+             + (f", {first} to {last} (column {col!r})." if col else ", no date column.")]
+    outcome = " ".join(text["05_outcome"].values())
+    if not re.search(rf"(?<![\d.,]){n}(?![\d]|[.,]\d)", re.sub(r"(?<=\d),(?=\d{3})", "", outcome)):
+        lines.append(f"Sample: the Outcome never states {n}, the number of rows in the "
+                     f"sample. Check the count it gives.")
+    differing: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    for step, fields in text.items() if col else ():
+        for name, value in fields.items():
+            for written, start, end in stated_periods(value):
+                if not (_same(first, start) and _same(last, end)):
+                    places = differing.setdefault((start, end), (written, []))[1]
+                    if f"{step}.{name}" not in places:
+                        places.append(f"{step}.{name}")
+    other = []
+    for (start, end), (written, places) in differing.items():
+        # One end right and one wrong is what a mis-stated sample looks like; a
+        # period with neither end in common is usually about something else.
+        if _same(first, start) or _same(last, end):
+            lines.append(f"Sample: CHECK {written!r} in {', '.join(places)} — it shares "
+                         f"only one end with the sample ({first} to {last}).")
+        else:
+            other.append(repr(written))
+    if other:
+        lines.append(f"Sample: other periods mentioned, fine if they are not the "
+                     f"sample's: {', '.join(other)}.")
+    return lines
+
+
+def _same(a: str, b: str) -> bool:
+    """Equal at the coarser precision of the two ('2017' matches '2017-06-01')."""
+    return a.startswith(b) or b.startswith(a)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -889,6 +1213,9 @@ def main(argv: list[str] | None = None) -> int:
     drafts_dir = Path(args.drafts_dir).resolve() if args.drafts_dir else None
     draft = build_chain_draft(root, repository=repo_url, commit=commit,
                               drafts_dir=drafts_dir)
+    outcome = (drafts_dir or root / "nanopubs" / "drafts") / "05_outcome.md"
+    sample_lines = sample_report(root, draft["steps"],       # may stop, before writing
+                                 outcome.read_text() if outcome.exists() else "")
     out = Path(args.out) if args.out else root / "nanopubs" / "chain-draft.json"
     out.write_text(json.dumps(draft, indent=2, ensure_ascii=False) + "\n")
 
@@ -917,6 +1244,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wikidata: {step}.{name} — the draft asked for {asked!r} and named "
               f"{qid}, but {qid} is {got!r}. One of the two is wrong; the QID is "
               f"what gets signed.", file=sys.stderr)
+    for label, qid, got, desc in SEARCHED:
+        print(f"Wikidata: {label!r} was resolved by search to {qid} — {got}"
+              f"{f' ({desc})' if desc else ''}. Confirm the sense, then write "
+              f"`{label} ({qid})` in the draft so it cannot change.", file=sys.stderr)
+    for step, date in RELEASE_DATE_USED:
+        print(f"Date: {step} has no completion date in its draft, so the release "
+              f"date {date} from CITATION.cff was used. Write the date the study "
+              f"finished in the draft if it differs.", file=sys.stderr)
+    for line in sample_lines:
+        print(line, file=sys.stderr)
     problems = len(UNRESOLVED) + len(EMPTY_WIKIDATA) + len(MISLABELLED)
     if problems:
         print(f"{problems} Wikidata problem(s) above.", file=sys.stderr)
