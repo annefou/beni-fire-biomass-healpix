@@ -4,6 +4,10 @@
 >
 > **Verify the actual numerical results first** by reading `results/` and `notebooks/03_analysis.py`. Don't quote numbers from memory. See `docs/verify-before-drafting.md`.
 
+> **What the headline number was computed on** (not published): the committed file with one row per date, site or record, or `none` and why. `pixi run build-chain-draft` stops without it.
+
+<!-- sample: data/clean/beni_cells.parquet -->
+
 ## Field-by-field draft
 
 <!-- field: outcome -->
